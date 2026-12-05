@@ -20,7 +20,45 @@ func privateStateDir(t *testing.T) string {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if safeStateDirectory(dir) == nil {
+		return dir
+	}
+	// Hosted runners commonly use a world-writable /tmp. Do not weaken the
+	// production permission checks to accommodate an unsafe test ancestor.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err = os.MkdirTemp(home, ".ddns-state-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := safeStateDirectory(dir); err != nil {
+		t.Fatalf("no secure directory for persistence fixtures: %v", err)
+	}
 	return dir
+}
+
+func TestPrivateStateDirectoryAvoidsInsecureSystemTemp(t *testing.T) {
+	insecure := t.TempDir()
+	if err := os.Chmod(insecure, 0777); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", insecure)
+	t.Run("separate temporary root", func(t *testing.T) {
+		dir := privateStateDir(t)
+		if err := safeStateDirectory(dir); err != nil {
+			t.Fatalf("test fixture inherited an insecure temporary ancestor: %v", err)
+		}
+		if strings.HasPrefix(dir, insecure+string(os.PathSeparator)) {
+			t.Fatal("private state fixture remained below world-writable TMPDIR")
+		}
+	})
 }
 
 func TestPersistentSharedNamespaceWithDifferentGraceKeepsNewestSuccess(t *testing.T) {
@@ -69,8 +107,14 @@ func TestPersistentEqualTimestampsDoNotResurrectOldAnswers(t *testing.T) {
 	c.SourceRangeHosts = []string{"a.example.org", "b.example.org"}
 	now := time.Now()
 	clock := func() time.Time { return now }
-	a, _ := constructMiddleware(context.Background(), next(), c, "a", nil, clock)
-	b, _ := constructMiddleware(context.Background(), next(), c, "b", nil, clock)
+	a, err := constructMiddleware(context.Background(), next(), c, "a", nil, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := constructMiddleware(context.Background(), next(), c, "b", nil, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.lookup = func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
 	}
@@ -147,8 +191,14 @@ func TestPersistentInstancesMergeNewestSuccess(t *testing.T) {
 	c.StateDirectory = privateStateDir(t)
 	c.SourceRangeHosts = []string{"a.example.org", "b.example.org"}
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	a, _ := constructMiddleware(context.Background(), next(), c, "a", nil, func() time.Time { return base.Add(time.Second) })
-	b, _ := constructMiddleware(context.Background(), next(), c, "b", nil, func() time.Time { return base.Add(2 * time.Second) })
+	a, err := constructMiddleware(context.Background(), next(), c, "a", nil, func() time.Time { return base.Add(time.Second) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := constructMiddleware(context.Background(), next(), c, "b", nil, func() time.Time { return base.Add(2 * time.Second) })
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.lookup = func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
 	}
