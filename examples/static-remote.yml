@@ -1,0 +1,7 @@
+# Use only after the public plugin registry can download and validate v1.0.0.
+# Preserve your actual alias; never register it in localPlugins at the same time.
+experimental:
+  plugins:
+    ddnsallowlist:
+      moduleName: github.com/sherbibv/traefik-ddns-allowlist
+      version: v1.0.0

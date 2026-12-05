@@ -3,9 +3,11 @@
 A standard-library-only Go middleware plugin for Traefik's Yaegi runtime. Module:
 `github.com/sherbibv/traefik-ddns-allowlist`; package: `traefik_ddns_allowlist`.
 
-**Review/testing stage. No production cutover is implied.** Keep this repository
-private until explicit approval to publish. The current distribution method is a
-local plugin mounted into Traefik, not an authenticated public plugin proxy.
+**Released: [v1.0.0](https://github.com/sherbibv/traefik-ddns-allowlist/releases/tag/v1.0.0).**
+The repository is public. Use the reviewed local-source mode or version-pinned
+remote loading after verifying the tag is available through Traefik's registry.
+A GitHub release or Go module proxy response alone does not establish that
+Traefik's plugin registry has indexed the version.
 
 ## Security model
 
@@ -180,7 +182,7 @@ using Cloudflare.** Forwarded-header trust is not that peer filter. This plugin'
 proxy CIDRs authorize who may assert the selected identity; they do not prove
 that the request reached the origin through a particular CDN zone or hostname.
 
-## Current private/local installation (isolated tests first)
+## Local installation and rollback
 
 Mount or copy the reviewed repository so that the source is available inside the
 Traefik container at:
@@ -235,24 +237,38 @@ middleware/router configuration should not be changed until isolated integration
 and security review are complete. Mounting source alone does not activate a
 plugin: Traefik must load the static declaration and router middleware reference.
 
-### Future public distribution (only after approval)
+### Version-pinned remote loading
 
-If the repository is explicitly approved for publication and the plugin's
-version has been released and is available through Traefik's plugin distribution
-service, replace the local declaration with version-pinned remote loading:
+Release `v1.0.0` is published. Once Traefik's plugin registry recognizes it,
+replace the local declaration with the remote registration below (also in
+`examples/static-remote.yml`). Preserve the alias used by your existing dynamic
+configuration; `ddnsallowlist` is only the example alias.
 
 ```yaml
 experimental:
   plugins:
     ddnsallowlist:
       moduleName: github.com/sherbibv/traefik-ddns-allowlist
-      version: vX.Y.Z # replace with an actually published, reviewed tag
+      version: v1.0.0
 ```
 
-This is not a claim that a public release or catalog entry currently exists.
-Private GitHub visibility is not made compatible with the public catalog by
-adding credentials to the configuration. The manifest's `localhost` test data
-intentionally initializes a denying middleware (local addresses are ineligible).
+Remove the same alias from `experimental.localPlugins`, preserve other plugins,
+and keep the persistence mount and middleware options unchanged. This static
+configuration change requires restarting Traefik; test a cold remote startup
+before touching a shared production proxy. Keep the reviewed local source as a
+rollback option.
+
+Traefik's catalog discovers public repositories bearing the `traefik-plugin`
+topic on its own schedule. Newly published versions can temporarily return
+`Unknown plugin` from the plugin registry even when GitHub and the Go module
+proxy can serve the tag. Do not treat a failed plugin download as harmless:
+Traefik may continue serving its ping endpoint while plugins are disabled.
+Verify actual allow/deny routes, not merely container health.
+
+Never move or overwrite a published tag: module proxies may cache it permanently.
+Do not add GitHub credentials to a public plugin URL. The manifest's `localhost`
+test data intentionally initializes a denying middleware (local addresses are
+ineligible).
 
 ## Development and verification
 
