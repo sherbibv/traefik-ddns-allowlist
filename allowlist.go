@@ -3,6 +3,8 @@ package traefik_ddns_allowlist
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -14,6 +16,7 @@ import (
 
 // Config is the Traefik middleware configuration.
 type Config struct {
+	StateDirectory         string   `json:"stateDirectory,omitempty"`
 	SourceRangeHosts       []string `json:"sourceRangeHosts,omitempty"`
 	SourceRangeIPs         []string `json:"sourceRangeIPs,omitempty"`
 	RefreshIntervalSeconds int      `json:"refreshIntervalSeconds,omitempty"`
@@ -33,18 +36,23 @@ type hostState struct {
 	success time.Time
 }
 type middleware struct {
-	next     http.Handler
-	static   []*net.IPNet
-	trusted  []*net.IPNet
-	depth    int
-	hosts    []string
-	timeout  time.Duration
-	grace    time.Duration
-	interval time.Duration
-	lookup   func(context.Context, string) ([]net.IPAddr, error)
-	now      func() time.Time
-	mu       sync.RWMutex
-	entries  map[string]hostState
+	name              string
+	freshness         map[string]string
+	failures          map[string]string
+	statePath         string
+	persistenceFailed bool
+	next              http.Handler
+	static            []*net.IPNet
+	trusted           []*net.IPNet
+	depth             int
+	hosts             []string
+	timeout           time.Duration
+	grace             time.Duration
+	interval          time.Duration
+	lookup            func(context.Context, string) ([]net.IPAddr, error)
+	now               func() time.Time
+	mu                sync.RWMutex
+	entries           map[string]hostState
 }
 
 // Conservative exclusions beyond net.IP.IsGlobalUnicast (which includes private
@@ -111,19 +119,35 @@ func validHost(s string) bool {
 
 // New constructs the middleware. DNS failure is not a configuration error.
 func New(ctx context.Context, next http.Handler, c *Config, name string) (http.Handler, error) {
-	m, err := newMiddleware(ctx, next, c, name, net.DefaultResolver.LookupIPAddr, time.Now)
+	return newAsyncMiddleware(ctx, next, c, name, net.DefaultResolver.LookupIPAddr, time.Now)
+}
+
+// newAsyncMiddleware is New's exact lifecycle with injected native-test seams.
+func newAsyncMiddleware(ctx context.Context, next http.Handler, c *Config, name string, lookup func(context.Context, string) ([]net.IPAddr, error), now func() time.Time) (http.Handler, error) {
+	m, err := constructMiddleware(ctx, next, c, name, lookup, now)
 	if err != nil {
 		return nil, err
 	}
 	if len(m.hosts) > 0 {
 		ticker := time.NewTicker(m.interval)
-		go func() { defer ticker.Stop(); m.run(ctx, ticker.C) }()
+		go func() { defer ticker.Stop(); m.refresh(ctx); m.run(ctx, ticker.C) }()
+		ageTicker := time.NewTicker(time.Second)
+		go func() { defer ageTicker.Stop(); m.runAge(ctx, ageTicker.C) }()
 	}
 	return m, nil
 }
 
 // newMiddleware exposes dependency seams only within this package's tests.
 func newMiddleware(ctx context.Context, next http.Handler, c *Config, name string, lookup func(context.Context, string) ([]net.IPAddr, error), now func() time.Time) (*middleware, error) {
+	m, err := constructMiddleware(ctx, next, c, name, lookup, now)
+	if err == nil {
+		m.refresh(ctx)
+	}
+	return m, err
+}
+
+// constructMiddleware validates and restores state, but never performs DNS.
+func constructMiddleware(ctx context.Context, next http.Handler, c *Config, name string, lookup func(context.Context, string) ([]net.IPAddr, error), now func() time.Time) (*middleware, error) {
 	if c == nil {
 		return nil, fmt.Errorf("config is required")
 	}
@@ -153,10 +177,11 @@ func newMiddleware(ctx context.Context, next http.Handler, c *Config, name strin
 		interval = 60
 	}
 	m := &middleware{
+		name: safeName(name), freshness: make(map[string]string), failures: make(map[string]string),
 		next:     next,
 		depth:    c.XForwardedForDepth,
 		interval: time.Duration(interval) * time.Second,
-		hosts:    append([]string(nil), c.SourceRangeHosts...),
+		hosts:    normalizedHosts(c.SourceRangeHosts),
 		timeout:  time.Duration(timeout) * time.Second,
 		grace:    time.Duration(grace) * time.Second,
 		lookup:   lookup,
@@ -193,7 +218,18 @@ func newMiddleware(ctx context.Context, next http.Handler, c *Config, name strin
 		}
 		m.static = append(m.static, n)
 	}
-	m.refresh(ctx)
+	if c.StateDirectory != "" {
+		if err := safeStateDirectory(c.StateDirectory); err != nil {
+			return nil, fmt.Errorf("invalid stateDirectory: dedicated private absolute directory required")
+		}
+		m.statePath = snapshotPath(c.StateDirectory, m.hosts)
+		stateIO.Lock()
+		m.entries = m.readSnapshot(false)
+		stateIO.Unlock()
+		for host := range m.entries {
+			m.transitionLocked(host, "stale", "persisted snapshot restored")
+		}
+	}
 	return m, nil
 }
 
@@ -216,6 +252,27 @@ func (m *middleware) run(ctx context.Context, ticks <-chan time.Time) {
 	}
 }
 
+// runAge is independent of resolver progress; expiry remains observable during
+// a stalled lookup even without incoming requests.
+func (m *middleware) runAge(ctx context.Context, ticks <-chan time.Time) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-ticks:
+			if !ok {
+				return
+			}
+			m.evaluateAge()
+		}
+	}
+}
+
 func (m *middleware) refresh(ctx context.Context) {
 	// Each host has its own deadline; an error never skips the remaining hosts.
 	for _, host := range m.hosts {
@@ -226,8 +283,11 @@ func (m *middleware) refresh(ctx context.Context) {
 		addresses, err := m.lookup(lookupCtx, host)
 		contextErr := lookupCtx.Err()
 		cancel()
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil || contextErr != nil {
-			log.Print("ddnsallowlist: DNS lookup failed")
+			m.failed(host, "DNS lookup failed")
 			continue
 		}
 		ips := make([]net.IP, 0, len(addresses))
@@ -237,16 +297,11 @@ func (m *middleware) refresh(ctx context.Context) {
 			}
 		}
 		if len(ips) == 0 {
-			log.Print("ddnsallowlist: DNS lookup returned no public addresses")
+			m.failed(host, "DNS lookup returned no public addresses")
 			continue
 		}
-		m.mu.Lock()
-		previous := m.entries[host]
-		m.entries[host] = hostState{ips: ips, success: m.now()}
-		m.mu.Unlock()
-		if !sameIPs(previous.ips, ips) {
-			log.Print("ddnsallowlist: DNS snapshot changed")
-		}
+		current := hostState{ips: ips, success: m.now()}
+		m.publish(ctx, host, current)
 	}
 }
 func sameIPs(a, b []net.IP) bool {
@@ -269,7 +324,72 @@ func sameIPs(a, b []net.IP) bool {
 	return true
 }
 
+func fingerprint(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:6])
+}
+func safeName(name string) string {
+	var b strings.Builder
+	for _, c := range name {
+		if b.Len() >= 48 {
+			break
+		}
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '@' {
+			b.WriteRune(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String() + "-" + fingerprint(name)
+}
+func (m *middleware) event(level, host, message string) {
+	log.Printf("[%s] ddnsallowlist middleware=%s host=%s %s", level, m.name, fingerprint(host), message)
+}
+
+// Caller holds m.mu. Only transitions are emitted, never repeated states.
+func (m *middleware) transitionLocked(host, state, reason string) {
+	previous := m.freshness[host]
+	if previous == state {
+		return
+	}
+	if previous == "" {
+		previous = "unknown"
+	}
+	level := "WARN"
+	if state == "healthy" {
+		level = "INFO"
+	}
+	m.event(level, host, fmt.Sprintf("freshness from=%s to=%s reason=%s", previous, state, reason))
+	m.freshness[host] = state
+}
+func (m *middleware) failed(host, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := "stale"
+	entry := m.entries[host]
+	now := m.now()
+	if len(entry.ips) == 0 || now.Before(entry.success) || now.Sub(entry.success) >= m.grace {
+		state = "expired"
+	}
+	if m.failures[host] != reason {
+		m.event("WARN", host, reason)
+	}
+	m.failures[host] = reason
+	m.transitionLocked(host, state, "lookup failure")
+}
+func (m *middleware) evaluateAge() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	for host, entry := range m.entries {
+		if now.Before(entry.success) || now.Sub(entry.success) >= m.grace {
+			m.transitionLocked(host, "expired", "maximum age reached")
+		}
+	}
+}
+
 func (m *middleware) allowed(ip net.IP) bool {
+	m.evaluateAge()
 	for _, n := range m.static {
 		if n.Contains(ip) {
 			return true
