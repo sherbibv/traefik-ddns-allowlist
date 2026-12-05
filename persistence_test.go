@@ -272,7 +272,7 @@ func TestPersistentNamespaceNormalizedHostsAndStaticSeparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.SourceRangeHosts = []string{"a.example.org", "b.example.org"}
+	c.SourceRangeHosts = []string{"a.example.org", "b.example.org."}
 	c.SourceRangeIPs = nil
 	restored, err := constructMiddleware(context.Background(), next(), c, "test", nil, func() time.Time { return now })
 	if err != nil {

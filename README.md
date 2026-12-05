@@ -118,8 +118,14 @@ leaves valid in-memory DNS authorization working, but logs a generic warning
 once, and recovery once: do not assume reload continuity until persistence works.
 
 Each filename is SHA-256 of the sorted, deduplicated, lowercase hostname set
-(with trailing dots removed) plus explicit schema/address-policy version
-`ddns-v1-public-v1`. Middleware names, static entries and proxy settings are not
+plus explicit schema/address-policy version `ddns-v2-lookup-identity-public-v1`.
+Trailing dots are preserved in both resolver arguments and state identities:
+`home.example.org.` is an absolute DNS name, while `home.example.org` follows the
+system resolver's search/ndots rules. Use trailing dots when absolute resolution
+is intended. These distinct names never share a snapshot namespace. Legacy
+`ddns-v1-public-v1` snapshots are not restored because they conflated those
+identities; the first lookup under the corrected schema must succeed again.
+Middleware names, static entries and proxy settings are not
 persisted. Host-set or schema/policy changes select another namespace; a static
 permission removed from config cannot return through a snapshot. All entries are
 checked for configured host membership, public-address policy, timestamps not in

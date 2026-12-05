@@ -17,7 +17,7 @@ import (
 )
 
 // Bump whenever the schema or public-address policy changes.
-const snapshotVersion = "ddns-v1-public-v1"
+const snapshotVersion = "ddns-v2-lookup-identity-public-v1"
 const maxSnapshotBytes = 1 << 20
 
 // Serializes read/merge/atomic replacement across all middleware instances in
@@ -71,7 +71,10 @@ type diskSnapshot struct {
 func normalizedHosts(hosts []string) []string {
 	set := make(map[string]bool)
 	for _, host := range hosts {
-		set[strings.ToLower(strings.TrimSuffix(host, "."))] = true
+		// Case is DNS-insensitive, but a trailing dot selects an absolute name
+		// rather than a search-relative lookup. Preserve it in both the resolver
+		// argument and persistence namespace.
+		set[strings.ToLower(host)] = true
 	}
 	result := make([]string, 0, len(set))
 	for host := range set {
