@@ -1,48 +1,135 @@
 http:
   routers:
     forwarded:
-      entryPoints: [web]
+      entryPoints:
+      - web
       rule: PathPrefix(`/forwarded`)
-      middlewares: [forwarded]
+      middlewares:
+      - marker
+      - forwarded
       service: fixture
     untrusted:
-      entryPoints: [web]
+      entryPoints:
+      - web
       rule: PathPrefix(`/untrusted`)
-      middlewares: [untrusted]
+      middlewares:
+      - marker
+      - untrusted
       service: fixture
     direct:
-      entryPoints: [web]
+      entryPoints:
+      - web
       rule: PathPrefix(`/direct`)
-      middlewares: [direct]
+      middlewares:
+      - marker
+      - direct
+      service: fixture
+    synthetic-cloudflare:
+      entryPoints:
+      - web
+      rule: PathPrefix(`/synthetic-cloudflare`)
+      middlewares:
+      - marker
+      - synthetic-cloudflare-peer
+      - forwarded
+      service: fixture
+    denied-peer:
+      entryPoints:
+      - web
+      rule: PathPrefix(`/denied-peer`)
+      middlewares:
+      - marker
+      - denied-peer
+      - forwarded
+      service: fixture
+    depth:
+      entryPoints:
+      - web
+      rule: PathPrefix(`/depth`)
+      middlewares:
+      - marker
+      - depth
+      service: fixture
+    persistent:
+      entryPoints:
+      - web
+      rule: PathPrefix(`/persistent`)
+      middlewares:
+      - marker
+      - persistent
       service: fixture
   services:
     fixture:
       loadBalancer:
         servers:
-          - url: http://127.0.0.1:18081
+        - url: http://127.0.0.1:18081
   middlewares:
     forwarded:
       plugin:
         ddns:
-          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          sourceRangeHosts:
+          - alpha.example.org
+          - beta.example.org
           refreshIntervalSeconds: 1
           lookupTimeoutSeconds: 1
           staleGraceSeconds: 3
           xForwardedForDepth: 1
-          trustedProxyCIDRs: [127.0.0.1/32]
+          trustedProxyCIDRs:
+          - 127.0.0.1/32
     untrusted:
       plugin:
         ddns:
-          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          sourceRangeHosts:
+          - alpha.example.org
+          - beta.example.org
           refreshIntervalSeconds: 1
           lookupTimeoutSeconds: 1
           staleGraceSeconds: 3
           xForwardedForDepth: 1
-          trustedProxyCIDRs: [10.0.0.0/8]
+          trustedProxyCIDRs:
+          - 10.0.0.0/8
     direct:
       plugin:
         ddns:
-          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          sourceRangeHosts:
+          - alpha.example.org
+          - beta.example.org
           refreshIntervalSeconds: 1
           lookupTimeoutSeconds: 1
           staleGraceSeconds: 3
+    marker:
+      headers:
+        customResponseHeaders:
+          X-Fixture-Generation: '0'
+    synthetic-cloudflare-peer:
+      ipAllowList:
+        sourceRange:
+        - 127.0.0.1/32
+    denied-peer:
+      ipAllowList:
+        sourceRange:
+        - 192.0.2.0/24
+    depth:
+      plugin:
+        ddns:
+          sourceRangeHosts:
+          - alpha.example.org
+          - beta.example.org
+          refreshIntervalSeconds: 1
+          lookupTimeoutSeconds: 1
+          staleGraceSeconds: 3
+          xForwardedForDepth: 2
+          trustedProxyCIDRs:
+          - 127.0.0.1/32
+    persistent:
+      plugin:
+        ddns:
+          sourceRangeHosts:
+          - persist.example.org
+          refreshIntervalSeconds: 1
+          lookupTimeoutSeconds: 1
+          staleGraceSeconds: 8
+          xForwardedForDepth: 1
+          trustedProxyCIDRs:
+          - 127.0.0.1/32
+          stateDirectory: /state/persistent

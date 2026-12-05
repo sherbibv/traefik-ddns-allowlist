@@ -2,6 +2,7 @@
 """Run the plugin in a disposable, network-isolated real Traefik instance."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ def main():
             "--security-opt", "no-new-privileges", "--pids-limit", "128",
             "--memory", "384m", "--cpus", "2",
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+            "--tmpfs", "/state:rw,noexec,nosuid,size=8m",
             "-v", f"{ROOT}:/plugins-local/src/github.com/sherbibv/traefik-ddns-allowlist:ro",
             "-v", f"{fixture}:/fixture:ro",
             "-v", f"{ROOT / 'integration/fixtures'}:/fixture-config:ro",
@@ -32,13 +34,18 @@ def main():
             "--entrypoint", "/fixture", IMAGE,
         ]
         try:
-            completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100)
+            completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
             print(completed.stdout, end="")
             marker = "INTEGRATION_RESULTS="
             if marker not in completed.stdout:
                 raise RuntimeError("The integration fixture did not report results")
             results, _ = json.JSONDecoder().raw_decode(completed.stdout.split(marker, 1)[1])
-            if completed.returncode or len(results) != 15 or not all(item["passed"] for item in results):
+            expected = {name for path in (ROOT / "integration/fixture").glob("*.go")
+                        for name in re.findall(r'check\("([^"\n]+)"', path.read_text())}
+            reported = [item["name"] for item in results]
+            if (completed.returncode or set(reported) != expected or len(reported) != len(expected)
+                    or not all(item["passed"] for item in results)):
+                print("Missing checks:", sorted(expected - set(reported)))
                 raise RuntimeError("Integration checks failed or are incomplete")
             print(f"PASS: {len(results)} real-Traefik integration checks")
         finally:

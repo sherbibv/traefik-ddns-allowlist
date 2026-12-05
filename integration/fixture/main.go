@@ -9,13 +9,14 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
 )
 
 var mu sync.RWMutex
+var stalled bool
+var queries int
 var addresses = map[string]string{}
 var failures = map[string]bool{"alpha.example.org": true, "beta.example.org": true}
 
@@ -72,10 +73,15 @@ func dnsServe() error {
 				name := strings.TrimSuffix(strings.Join(labels, "."), ".")
 				qtype := binary.BigEndian.Uint16(packet[pos : pos+2])
 				end := pos + 4
-				mu.RLock()
+				mu.Lock()
+				queries++
+				stall := stalled
 				fail := failures[name]
 				ipstr := addresses[name]
-				mu.RUnlock()
+				mu.Unlock()
+				if stall {
+					return
+				}
 				response := append([]byte(nil), packet[:end]...)
 				response[2] = 0x81
 				response[3] = 0x80
@@ -106,21 +112,24 @@ func dnsServe() error {
 	}()
 	return nil
 }
-func status(path, xff string) int {
+func response(path string, xffs ...string) (int, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:18080"+path, nil)
-	if xff != "" {
-		req.Header.Set("X-Forwarded-For", xff)
+	for _, xff := range xffs {
+		if xff != "" {
+			req.Header.Add("X-Forwarded-For", xff)
+		}
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0
+		return 0, ""
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode
+	return resp.StatusCode, resp.Header.Get("X-Fixture-Generation")
 }
+func status(path, xff string) int { code, _ := response(path, xff); return code }
 func waitStatus(path, xff string, want int) bool {
 	until := time.Now().Add(12 * time.Second)
 	for time.Now().Before(until) {
@@ -139,23 +148,20 @@ func main() {
 	backend := &http.Server{Addr: "127.0.0.1:18081", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200); fmt.Fprint(w, "fixture-backend") })}
 	go backend.ListenAndServe()
 	defer backend.Close()
-	cmd := exec.Command("/usr/local/bin/traefik", "--configFile=/fixture-config/traefik.yml")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		fmt.Println(err)
-		os.Exit(1)
+	if err := os.MkdirAll("/tmp/fixture-config", 0700); err != nil {
+		panic(err)
 	}
-	defer func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-		}
-	}()
+	if err := os.Chmod("/state", 0700); err != nil {
+		panic(err)
+	}
+	if err := os.MkdirAll("/state/persistent", 0700); err != nil {
+		panic(err)
+	}
+	if err := writeConfig(0, false); err != nil {
+		panic(err)
+	}
+	cmd := startTraefik()
+	defer func() { stopTraefik(cmd) }()
 	ready := waitStatus("/ping", "", 200)
 	check("isolated Traefik starts", ready, "GET /ping must return 200")
 	if ready {
@@ -171,6 +177,19 @@ func main() {
 		check("malformed header denied", status("/forwarded", "not-an-ip") == 403, "invalid selected client address")
 		check("untrusted proxy spoof denied", status("/untrusted", "8.8.8.8") == 403, "loopback not in this middleware trusted proxy list")
 		check("default mode ignores spoofed header", status("/direct", "8.8.8.8") == 403, "socket peer is loopback, not dynamic public address")
+		check("synthetic Cloudflare-shaped peer chain allows visitor", status("/synthetic-cloudflare", "8.8.8.8") == 200, "synthetic loopback immediate proxy; not actual Cloudflare authentication")
+		check("synthetic Cloudflare-shaped peer chain denies unknown visitor", status("/synthetic-cloudflare", "8.8.4.4") == 403, "peer filter precedes visitor plugin")
+		check("peer filter denies before visitor allow", status("/denied-peer", "8.8.8.8") == 403, "real loopback peer excluded by 192.0.2.0/24 test filter")
+		code, _ := response("/depth", "8.8.8.8", "8.8.4.4")
+		check("multiple XFF fields select from right", code == 200, "Header.Add sends separate fields, depth two selects first")
+		code, _ = response("/depth", "8.8.4.4", "8.8.8.8")
+		check("multiple XFF fields deny wrong selected client", code == 403, "depth two must not choose the rightmost allowlisted IP")
+		check("short XFF chain denies", status("/depth", "8.8.8.8") == 403, "depth two requires two values")
+		mu.Lock()
+		addresses["beta.example.org"] = "2606:4700:4700::1111"
+		mu.Unlock()
+		check("public IPv6 forwarded visitor exact match", waitStatus("/forwarded", "2606:4700:4700::1111", 200), "valid public IPv6 DNS AAAA")
+		check("different public IPv6 visitor denied", status("/forwarded", "2606:4700:4700::1001") == 403, "IPv6 comparison is exact")
 		mu.Lock()
 		failures["alpha.example.org"] = true
 		addresses["beta.example.org"] = "1.1.1.1"
@@ -189,6 +208,7 @@ func main() {
 		mu.Unlock()
 		check("recovers after complete outage", waitStatus("/forwarded", "8.8.8.8", 200), "no Traefik restart needed")
 	}
+	runtimeChecks(&cmd)
 	data, _ := json.MarshalIndent(results, "", "  ")
 	fmt.Println("INTEGRATION_RESULTS=" + string(data))
 	bad := false

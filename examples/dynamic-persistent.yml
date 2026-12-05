@@ -1,0 +1,19 @@
+# Opt-in persistence for ONE isolated Traefik process only.
+# Mount a dedicated pre-created runtime-owned 0700 directory at this path.
+# Do not share the directory with another container/process; see README.md.
+# All DNS names/paths here are generic placeholders, not production values.
+http:
+  middlewares:
+    home-ddns-persistent:
+      plugin:
+        ddnsallowlist:
+          sourceRangeHosts:
+            - home.example.org
+            - office.example.org
+          sourceRangeIPs: []
+          stateDirectory: /var/lib/traefik-ddns-state
+          refreshIntervalSeconds: 60
+          lookupTimeoutSeconds: 6
+          staleGraceSeconds: 3600
+          xForwardedForDepth: 0
+          trustedProxyCIDRs: []

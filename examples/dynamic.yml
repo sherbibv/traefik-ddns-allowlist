@@ -12,5 +12,6 @@ http:
           refreshIntervalSeconds: 60
           lookupTimeoutSeconds: 6
           staleGraceSeconds: 3600
+          stateDirectory: "" # optional persistence disabled
           xForwardedForDepth: 0
           trustedProxyCIDRs: []

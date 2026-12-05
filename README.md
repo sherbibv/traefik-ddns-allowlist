@@ -13,11 +13,12 @@ local plugin mounted into Traefik, not an authenticated public plugin proxy.
   Forwarded headers are ignored unless header mode is explicitly enabled.
 - The allowlist is the union of explicitly configured static public IPs/CIDRs and
   unexpired per-host DNS snapshots. Empty means **403 Forbidden**, never allow-all.
-- DNS runs at startup and in a background ticker, **never on the request path**.
-  Each hostname gets a separate `context.WithTimeout` and uses
-  `net.DefaultResolver.LookupIPAddr` (A and AAAA). Hosts are resolved sequentially;
-  one host's error does not skip the others. Startup can take up to approximately
-  hostname-count × lookup-timeout; cancellation ends outstanding lookups.
+- Construction validates configuration and restores bounded local state, then returns
+  **without waiting for DNS**. A background worker immediately refreshes and then
+  uses a ticker; DNS is **never on the request path**. Each hostname gets a
+  separate `context.WithTimeout` and uses `net.DefaultResolver.LookupIPAddr`
+  (A and AAAA). Hosts are resolved sequentially; one host's error does not skip
+  the others. Cancellation ends outstanding lookups and prevents their publication.
 - DNS errors, empty results and results containing no eligible addresses are
   operational failures, **not construction errors**. They leave that host's last
   successful snapshot unchanged. Startup failures still construct a denying
@@ -27,16 +28,27 @@ local plugin mounted into Traefik, not an authenticated public plugin proxy.
   including while refresh is stalled. At age **>= staleGraceSeconds**, it denies
   those DNS-derived addresses. Grace is a maximum age since success, not an extra
   period added after a failed lookup. Static entries do not expire.
-- **No persisted state.** After a restart or middleware recreation, DNS must
-  succeed again before any DNS-derived entry is allowed; explicitly configured
-  static entries are the only exception. A restart during a DNS outage therefore
-  denies DNS-only clients even if they had been allowed before restart.
+- Persistence is **optional and disabled by default** (`stateDirectory: ""`).
+  Without it, restart/recreation denies DNS-only clients until DNS succeeds.
+  With it, eligible unexpired disk snapshots can authorize during a DNS outage
+  after reload/restart. Restoration **never renews the last-success timestamp**.
+  Missing, corrupt, unsafe, expired or future state cannot grant permission.
+  See the dedicated-directory requirements below before opting in.
 - Configuration slices and DNS answer IP bytes are copied. DNS I/O does not hold
   the request-state lock. Snapshots are synchronized and never mutated in place.
-- Only snapshot changes and generic lookup errors are logged with `log` from the
-  Go standard library. No request logs, header values, bodies, hostnames, resolved
-  addresses, or raw resolver errors are emitted by this plugin. Repeated lookup
-  errors can log once per failed host per refresh.
+- Freshness transitions, address-set changes and generic error/recovery events
+  use the standard-library logger. Unchanged successes and repeated identical
+  failures are quiet. Each line contains a bounded sanitized middleware name
+  and opaque hostname fingerprint, never DNS names, IPs, paths, request/header
+  data, credentials or raw resolver/filesystem errors. Treat middleware names
+  as non-secret configuration identifiers; do not put credentials in names.
+  Freshness is `healthy` after success, `stale` after failure/restore while still
+  eligible, and `expired` when permission reaches its maximum age. Recovery is
+  logged even when addresses are unchanged. A separate one-second age worker
+  observes expiry even if DNS is stalled; request checks also evaluate age.
+  Messages carry explicit `[INFO]`/`[WARN]` prefixes. Traefik's Yaegi stdlog adapter
+  may wrap stderr as `ERR`; use the inner prefix for plugin event severity.
+  There is no HTTP diagnostics endpoint exposing configuration.
 - DNS is an authorization dependency: anyone able to alter the configured DNS
   records/resolver can authorize a different public address. This is not a DNSSEC
   validator, user-authentication mechanism, rate limiter, or proxy-origin filter.
@@ -63,6 +75,7 @@ networks; use the narrowest actual proxy ranges, never a catch-all network.
 | --- | --- | --- | --- |
 | `sourceRangeHosts` | string list | empty | DNS hostnames; not URLs, IP literals or host:port strings. ASCII labels; use punycode for IDNs. A trailing dot is accepted. |
 | `sourceRangeIPs` | string list | empty | Explicit public IPv4/IPv6 addresses or CIDRs. |
+| `stateDirectory` | string | empty (disabled) | Opt-in existing dedicated private absolute directory for DNS snapshots; never a shared writer directory. |
 | `refreshIntervalSeconds` | integer | `60` | Background ticker interval. |
 | `lookupTimeoutSeconds` | integer | `6` | Independent per-host DNS deadline. |
 | `staleGraceSeconds` | integer | `3600` | Maximum age of DNS-derived permission since last success. |
@@ -75,6 +88,70 @@ malformed hostnames, invalid proxy CIDRs and header depth without proxy trust ar
 configuration errors. Choose grace longer than a full refresh cycle, accounting
 for all hostname lookup timeouts and expected DNS outages. Small grace values can
 intentionally cause intermittent denial between successful refreshes.
+
+### Optional durable DNS snapshots
+
+The default example leaves `stateDirectory: ""`: **no disk reads or writes**.
+Opt in only with a dedicated directory mounted read-write separately from the
+read-only plugin source. `examples/dynamic-persistent.yml` uses the placeholder
+container path `/var/lib/traefik-ddns-state`. Before starting an isolated test,
+create the host directory, set mode **0700** and ownership to the container's
+Traefik runtime UID, then bind-mount it at that exact container path. For example,
+replace the illustrative service UID/GID with the actual isolated runtime IDs:
+
+```sh
+install -d -m 0700 -o TRAEFIK_UID -g TRAEFIK_GID /srv/isolated-traefik/ddns-state
+# Add this mount to the isolated container's existing configuration:
+# /srv/isolated-traefik/ddns-state:/var/lib/traefik-ddns-state:rw
+```
+
+This is a deployment template, not an instruction to modify production. Do not
+use a shared temp directory, the plugin checkout, a general configuration/data
+folder, or a mount shared by multiple Traefik processes. The directory must
+already exist, be absolute and clean (no `..` or symlink components), and have no
+group/world permissions. All ancestors must be directories without symlinks or
+group/world write permission. Snapshots must be regular files with no group/world
+permissions. Unsafe directory configuration is rejected. Missing, unsafe,
+oversized or corrupt snapshot files are ignored, never used to broaden access;
+unsafe existing files are not followed or overwritten. A filesystem write failure
+leaves valid in-memory DNS authorization working, but logs a generic warning
+once, and recovery once: do not assume reload continuity until persistence works.
+
+Each filename is SHA-256 of the sorted, deduplicated, lowercase hostname set
+(with trailing dots removed) plus explicit schema/address-policy version
+`ddns-v1-public-v1`. Middleware names, static entries and proxy settings are not
+persisted. Host-set or schema/policy changes select another namespace; a static
+permission removed from config cannot return through a snapshot. All entries are
+checked for configured host membership, public-address policy, timestamps not in
+the future, and the instance's grace on restore and on requests. Invalid entries
+are skipped independently. File reads are capped at **1 MiB**. Writes use a private
+0600 temporary file in the same directory, file sync, atomic rename and directory
+sync. An interrupted write leaves the previous complete snapshot or the new one,
+not a partially rewritten authorization file. Snapshot timestamps are DNS success
+times, not file modification, construction or restoration times.
+
+**Single-process ownership is required.** A process-wide mutex serializes
+read/merge/write across route instances and overlapping configuration generations.
+Live instances keep independent request snapshots; other instances' successes
+are merged when publishing a success or reconstructing, not read from disk on
+requests. A failed refresh never renews an instance's existing authorization age.
+The newest per-host success wins; equal-timestamp previously saved records win
+over stale instance copies, while a newly completed lookup may replace them.
+Instances may use different grace periods: expired records can remain on disk to
+avoid erasing another instance's newer success, but every instance applies its
+own grace before granting permission. There is deliberately no syscall/flock
+assumption in Yaegi and **no cross-process locking**. Give each replica/process
+its own directory and volume; do not run concurrent writers or editors against
+it. Trusted ownership of the private directory and protected ancestors prevents
+untrusted path replacement; malicious same-UID/root writers are outside the
+security boundary, as they can also replace plugin/configuration files.
+
+Snapshots contain runtime-private DNS names, public IPs and success timestamps.
+They are not encrypted; protect backups and volume access, never commit them or
+upload them as CI artifacts. Fingerprinted filenames/logs do not anonymize the
+file content. An accurate system clock is an authorization prerequisite. Deleting
+state intentionally removes restart continuity; it does not revoke a live
+instance's in-memory snapshot before its normal expiry.
 
 ### Forwarded-header mode: explicit trust is mandatory
 
@@ -106,6 +183,7 @@ Traefik container at:
 /plugins-local/src/github.com/sherbibv/traefik-ddns-allowlist/
   go.mod
   allowlist.go
+  persistence.go
   .traefik.yml
 ```
 
@@ -141,6 +219,7 @@ http:
           refreshIntervalSeconds: 60
           lookupTimeoutSeconds: 6
           staleGraceSeconds: 3600
+          stateDirectory: "" # disabled; opt-in example below
 ```
 
 Attach `home-ddns@file` to a test router explicitly. The example hostnames are
@@ -179,12 +258,12 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 ```
 
 Go module language version is 1.22; no external dependencies, generics, unsafe,
-custom resolver interfaces or persistence are used. Unexported resolver/clock and
+custom resolver interfaces or third-party persistence libraries are used. Unexported resolver/clock and
 ticker-channel seams make unit tests deterministic without external DNS.
 
 ```sh
 go test ./...
-go test -race -count=1 ./...
+go test -race -shuffle=on -count=5 ./...
 go vet ./...
 ```
 
