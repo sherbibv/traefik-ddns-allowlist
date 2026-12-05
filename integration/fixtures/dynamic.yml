@@ -1,0 +1,48 @@
+http:
+  routers:
+    forwarded:
+      entryPoints: [web]
+      rule: PathPrefix(`/forwarded`)
+      middlewares: [forwarded]
+      service: fixture
+    untrusted:
+      entryPoints: [web]
+      rule: PathPrefix(`/untrusted`)
+      middlewares: [untrusted]
+      service: fixture
+    direct:
+      entryPoints: [web]
+      rule: PathPrefix(`/direct`)
+      middlewares: [direct]
+      service: fixture
+  services:
+    fixture:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:18081
+  middlewares:
+    forwarded:
+      plugin:
+        ddns:
+          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          refreshIntervalSeconds: 1
+          lookupTimeoutSeconds: 1
+          staleGraceSeconds: 3
+          xForwardedForDepth: 1
+          trustedProxyCIDRs: [127.0.0.1/32]
+    untrusted:
+      plugin:
+        ddns:
+          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          refreshIntervalSeconds: 1
+          lookupTimeoutSeconds: 1
+          staleGraceSeconds: 3
+          xForwardedForDepth: 1
+          trustedProxyCIDRs: [10.0.0.0/8]
+    direct:
+      plugin:
+        ddns:
+          sourceRangeHosts: [alpha.example.org, beta.example.org]
+          refreshIntervalSeconds: 1
+          lookupTimeoutSeconds: 1
+          staleGraceSeconds: 3

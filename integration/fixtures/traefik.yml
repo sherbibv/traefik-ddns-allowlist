@@ -1,0 +1,17 @@
+entryPoints:
+  web:
+    address: ':18080'
+    forwardedHeaders:
+      trustedIPs:
+        - 127.0.0.1/32
+providers:
+  file:
+    filename: /fixture-config/dynamic.yml
+ping:
+  entryPoint: web
+log:
+  level: INFO
+experimental:
+  localPlugins:
+    ddns:
+      moduleName: github.com/sherbibv/traefik-ddns-allowlist

@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.test
+coverage.out
+integration/fixture/fixture

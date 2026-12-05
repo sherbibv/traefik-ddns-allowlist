@@ -1,0 +1,10 @@
+displayName: DDNS Allowlist
+type: middleware
+import: github.com/sherbibv/traefik-ddns-allowlist
+summary: Fail-closed dynamic source IP allowlist with bounded DNS refresh and trusted-proxy validation.
+testData:
+  sourceRangeHosts:
+    - localhost
+  refreshIntervalSeconds: 60
+  lookupTimeoutSeconds: 6
+  staleGraceSeconds: 3600

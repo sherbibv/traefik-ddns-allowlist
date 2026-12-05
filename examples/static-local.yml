@@ -1,0 +1,8 @@
+# Static Traefik configuration for isolated local-plugin testing.
+# Mount the repository read-only at:
+# /plugins-local/src/github.com/sherbibv/traefik-ddns-allowlist
+# when Traefik's working directory is /.
+experimental:
+  localPlugins:
+    ddnsallowlist:
+      moduleName: github.com/sherbibv/traefik-ddns-allowlist

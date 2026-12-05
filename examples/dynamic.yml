@@ -1,0 +1,16 @@
+# Dynamic middleware only: attach home-ddns@file to an isolated test router.
+# Generic placeholders; do not put real deployment values in this repository.
+http:
+  middlewares:
+    home-ddns:
+      plugin:
+        ddnsallowlist:
+          sourceRangeHosts:
+            - home.example.org
+            - office.example.org
+          sourceRangeIPs: []
+          refreshIntervalSeconds: 60
+          lookupTimeoutSeconds: 6
+          staleGraceSeconds: 3600
+          xForwardedForDepth: 0
+          trustedProxyCIDRs: []
