@@ -295,10 +295,15 @@ func TestPersistentNamespaceNormalizedHostsAndStaticSeparation(t *testing.T) {
 }
 
 func TestPersistentUnsafePathsAndBoundedReads(t *testing.T) {
+	insecureTemp := t.TempDir()
+	if err := os.Chmod(insecureTemp, 0777); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", insecureTemp)
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, kind := range []string{"directory writable", "directory symlink", "ancestor writable", "file writable", "file symlink", "oversized", "bad schema", "corrupt", "missing"} {
 		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
+			root := privateStateDir(t)
 			dir := filepath.Join(root, "state")
 			if err := os.Mkdir(dir, 0700); err != nil {
 				t.Fatal(err)
